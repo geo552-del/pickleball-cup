@@ -1,0 +1,1523 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#065f46" />
+  <title>ピックルボール大会管理</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    html, body {
+      font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif;
+      background: #f1f5f9;
+      -webkit-tap-highlight-color: transparent;
+      overscroll-behavior-y: contain;
+    }
+    .safe-pb { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 5rem); }
+    .safe-nav { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  </style>
+  <script type="module">
+    import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+    import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+    import { getFirestore, doc, setDoc, onSnapshot, runTransaction, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+    window.__FB_SDK__ = { initializeApp, getApps, getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, getFirestore, doc, setDoc, onSnapshot, runTransaction, serverTimestamp };
+    window.dispatchEvent(new Event("fb-sdk-ready"));
+  </script>
+</head>
+<body class="bg-slate-100 text-slate-900 antialiased">
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useEffect, useMemo, useRef, useCallback } = React;
+
+const DEFAULT_FIREBASE_CONFIG = {
+    apiKey: "AIzaSyD2Y96W2wdKBXFas78mmxTrk7FOCNdi6Jc",
+  authDomain: "pickleball-cup.firebaseapp.com",
+  projectId: "pickleball-cup",
+  storageBucket: "pickleball-cup.firebasestorage.app",
+  messagingSenderId: "359465197063",
+  appId: "1:359465197063:web:530bea7806031f3c3794a2",
+  measurementId: "G-TTEXPN045B"
+
+};
+
+const LS_FB_KEY = "pb_fb_cfg_v1";
+const LS_ROSTER_KEY = "pb_member_roster_v1";
+const LS_DATA_PREFIX = "pb_local_v3_";
+const LS_LAST_ID = "pb_last_id_v3";
+const memStore = {};
+const sGet = (k) => { try { return localStorage.getItem(k) ?? memStore[k] ?? null; } catch { return memStore[k] ?? null; } };
+const sSet = (k, v) => { memStore[k] = v; try { localStorage.setItem(k, v); } catch {} };
+
+const isValidFb = (c) => !!(c && c.apiKey && c.projectId && c.authDomain && c.appId);
+const getInitFb = () => {
+  if (isValidFb(DEFAULT_FIREBASE_CONFIG)) return DEFAULT_FIREBASE_CONFIG;
+  try { const p = JSON.parse(sGet(LS_FB_KEY) || "null"); return isValidFb(p) ? p : null; } catch { return null; }
+};
+const genId = () => "pb-" + Array.from({ length: 8 }, () => "abcdefghjkmnpqrstuvwxyz23456789"[Math.floor(Math.random() * 31)]).join("");
+const DEF_NAMES = ["荒谷", "砂子", "塩谷", "山越", "羽根田", "宮田"];
+const DEFAULT_DURATIONS = { 4: 8, 5: 7, 6: 6 };
+
+const buildInitialRoster = () => DEF_NAMES.map((name, i) => ({ id: `mem_${i + 1}`, name }));
+const loadRoster = () => {
+  try {
+    const raw = sGet(LS_ROSTER_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch {}
+  const init = buildInitialRoster();
+  sSet(LS_ROSTER_KEY, JSON.stringify(init));
+  return init;
+};
+const saveRosterStorage = (list) => sSet(LS_ROSTER_KEY, JSON.stringify(list));
+
+const fmtSec = (sec) => {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+};
+
+function playEndNotification() {
+  try { navigator.vibrate?.([220, 100, 220, 100, 300]); } catch {}
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const ctx = new AC();
+    [0, 0.22].forEach((offset, i) => {
+      const osc = ctx.createOscillator(), gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = i === 0 ? 880 : 1174.66;
+      gain.gain.setValueAtTime(0.18, ctx.currentTime + offset);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + offset + 0.18);
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + offset); osc.stop(ctx.currentTime + offset + 0.19);
+    });
+  } catch {}
+}
+
+const getPrizeRules = (n) => n === 4
+  ? { prizes: { 1: 3000, 2: 2000 }, orgRank: 4, text: "1位:3,000円 / 2位:2,000円 / 3・4位:なし / 4位:次回幹事" }
+  : n === 5
+  ? { prizes: { 1: 3000, 2: 2000 }, orgRank: 5, text: "1位:3,000円 / 2位:2,000円 / 3位以下:なし / 5位:次回幹事" }
+  : { prizes: { 1: 3000, 2: 2000, 3: 1000 }, orgRank: 6, text: "1位:3,000円 / 2位:2,000円 / 3位:1,000円 / 4・5位:なし / 6位:次回幹事" };
+
+const TIE_METHODS = {
+  extra_match: { id: "extra_match", label: "同点者だけで追加決定戦", desc: "同勝数のメンバーだけで追加の決定戦を行います。" },
+  serve_challenge: { id: "serve_challenge", label: "サーブチャレンジ", desc: "サーブのターゲット成功数等で順位を決めます。" },
+  janken: { id: "janken", label: "じゃんけん", desc: "じゃんけんで最終順位を決定します。" }
+};
+const SCORING = {
+  rally: { id: "rally", label: "ラリーポイント方式（推奨）", desc: "サーブ権に関係なくラリー勝者に毎回1点加算。" },
+  traditional: { id: "traditional", label: "通常公式ルールに近い得点方式", desc: "サーブ権を持つ側のみ得点できるサイドアウト制。" }
+};
+const END_CONDITIONS = {
+  time: { id: "time", label: "時間制", desc: "制限時間終了時点で得点が多い側が勝者（同点時は1点先取延長戦）。" },
+  points: { id: "points", label: "得点制", desc: "設定した目標得点に先に到達した側が勝者（経過時間を計測）。" },
+  hybrid: { id: "hybrid", label: "時間または得点の併用制", desc: "制限時間または目標得点のどちらかに先に到達した時点で試合終了。" }
+};
+
+const shuffle = (a) => {
+  const b = [...a];
+  for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; }
+  return b;
+};
+const pKey = (a, b) => (a < b ? `${a}_${b}` : `${b}_${a}`);
+
+function evaluateSchedule(players, matches) {
+  if (!players?.length || !matches?.length) {
+    return {
+      penalty: 0, isOptimal: false, plays: {}, rests: {},
+      minP: 0, maxP: 0, minR: 0, maxR: 0, consecRest: 0, dupPair: 0,
+      usedPairs: 0, totalPairs: 0, issues: ["選択人数と参加人数が一致すると対戦表が生成されます"]
+    };
+  }
+  const n = players.length;
+  const plays = {}, rests = {}, pairs = {}, opp = {}, restIdx = {}, streak = {}, maxStreak = {};
+  players.forEach(p => {
+    plays[p.id] = 0; rests[p.id] = 0; restIdx[p.id] = []; streak[p.id] = 0; maxStreak[p.id] = 0; opp[p.id] = {};
+    players.forEach(q => { if (p.id !== q.id) opp[p.id][q.id] = 0; });
+  });
+  let consecRest = 0, dupPair = 0;
+  matches.forEach((m, i) => {
+    const act = new Set([...m.teamA, ...m.teamB]);
+    [...m.teamA, ...m.teamB].forEach(id => { if (plays[id] !== undefined) plays[id]++; });
+    [m.teamA, m.teamB].forEach(t => { const k = pKey(t[0], t[1]); pairs[k] = (pairs[k] || 0) + 1; if (pairs[k] > 1) dupPair++; });
+    m.teamA.forEach(a => m.teamB.forEach(b => { if (opp[a]?.[b] !== undefined) { opp[a][b]++; opp[b][a]++; } }));
+    players.forEach(p => {
+      if (!act.has(p.id)) {
+        rests[p.id]++;
+        if (restIdx[p.id].slice(-1)[0] === i - 1) consecRest++;
+        restIdx[p.id].push(i); streak[p.id] = 0;
+      } else {
+        streak[p.id]++; maxStreak[p.id] = Math.max(maxStreak[p.id], streak[p.id]);
+      }
+    });
+  });
+  const pv = Object.values(plays), rv = Object.values(rests);
+  const minP = Math.min(...pv), maxP = Math.max(...pv), minR = Math.min(...rv), maxR = Math.max(...rv);
+  const playDiff = maxP - minP, restDiff = maxR - minR;
+  let oppVar = 0, oppSpread = 0;
+  players.forEach(p => {
+    const c = Object.values(opp[p.id]), mean = c.reduce((s, v) => s + v, 0) / Math.max(1, c.length);
+    oppSpread = Math.max(oppSpread, Math.max(...c) - Math.min(...c));
+    c.forEach(v => { oppVar += (v - mean) ** 2; });
+  });
+  const penalty = playDiff * 10000 + restDiff * 10000 + consecRest * 5000 + dupPair * 2000 + oppVar * 50 + Math.max(0, Math.max(...Object.values(maxStreak)) - 3) * 10;
+  const issues = [];
+  if (playDiff > 0) issues.push(`出場回数差あり（${minP}〜${maxP}回）`);
+  if (restDiff > 0) issues.push(`休憩回数差あり（${minR}〜${maxR}回）`);
+  if (consecRest > 0) issues.push(`連続休憩 ${consecRest}件`);
+  if (dupPair > 0) issues.push(`ペア重複 ${dupPair}回`);
+  if (oppSpread > 1) issues.push(`対戦回数差 ${oppSpread}`);
+  return {
+    penalty, isOptimal: playDiff === 0 && restDiff === 0 && consecRest === 0 && dupPair === 0,
+    plays, rests, minP, maxP, minR, maxR, consecRest, dupPair,
+    usedPairs: Object.keys(pairs).length, totalPairs: (n * (n - 1)) / 2, issues
+  };
+}
+
+function generateBestSchedule(players) {
+  const n = players.length;
+  if (n !== 4 && n !== 5 && n !== 6) {
+    return { matches: [], verification: evaluateSchedule(players, []) };
+  }
+  const cands = [];
+  if (n === 4) {
+    for (let t = 0; t < 20; t++) {
+      const p = shuffle(players);
+      cands.push(shuffle([
+        { teamA: [p[0].id, p[1].id], teamB: [p[2].id, p[3].id], resting: [] },
+        { teamA: [p[0].id, p[2].id], teamB: [p[1].id, p[3].id], resting: [] },
+        { teamA: [p[0].id, p[3].id], teamB: [p[1].id, p[2].id], resting: [] }
+      ]));
+    }
+  } else if (n === 5) {
+    for (let t = 0; t < 40; t++) {
+      const p = shuffle(players);
+      cands.push(shuffle([
+        { teamA: [p[0].id, p[1].id], teamB: [p[2].id, p[3].id], resting: [p[4].id] },
+        { teamA: [p[0].id, p[2].id], teamB: [p[1].id, p[4].id], resting: [p[3].id] },
+        { teamA: [p[0].id, p[4].id], teamB: [p[1].id, p[3].id], resting: [p[2].id] },
+        { teamA: [p[0].id, p[3].id], teamB: [p[2].id, p[4].id], resting: [p[1].id] },
+        { teamA: [p[1].id, p[2].id], teamB: [p[3].id, p[4].id], resting: [p[0].id] }
+      ]));
+    }
+  } else {
+    for (let t = 0; t < 100; t++) {
+      const p = shuffle(players);
+      const base = [
+        { teamA: [p[2].id, p[3].id], teamB: [p[4].id, p[5].id], resting: [p[0].id, p[1].id] },
+        { teamA: [p[0].id, p[4].id], teamB: [p[1].id, p[5].id], resting: [p[2].id, p[3].id] },
+        { teamA: [p[0].id, p[2].id], teamB: [p[1].id, p[3].id], resting: [p[4].id, p[5].id] },
+        { teamA: [p[1].id, p[4].id], teamB: [p[3].id, p[5].id], resting: [p[0].id, p[2].id] },
+        { teamA: [p[0].id, p[3].id], teamB: [p[2].id, p[5].id], resting: [p[1].id, p[4].id] },
+        { teamA: [p[0].id, p[1].id], teamB: [p[2].id, p[4].id], resting: [p[3].id, p[5].id] }
+      ];
+      cands.push(base, shuffle(base));
+    }
+  }
+  let best = cands[0], bestEv = evaluateSchedule(players, best);
+  for (let i = 1; i < cands.length; i++) {
+    const ev = evaluateSchedule(players, cands[i]);
+    if (ev.penalty < bestEv.penalty) { bestEv = ev; best = cands[i]; }
+  }
+  return {
+    matches: best.map((m, i) => ({
+      id: `m_${i + 1}`, matchNumber: i + 1, ...m,
+      status: "pending", winner: null, scoreA: null, scoreB: null, elapsedSeconds: null, endReason: null, completedAt: null
+    })),
+    verification: bestEv
+  };
+}
+
+function computeStandings(players, matches, tieRes = {}) {
+  const map = {};
+  players.forEach(p => { map[p.id] = { id: p.id, name: p.name, played: 0, wins: 0, losses: 0 }; });
+  const doneCount = matches.filter(m => m.status === "completed").length;
+  const allDone = matches.length > 0 && doneCount === matches.length;
+  matches.forEach(m => {
+    if (m.status !== "completed" || !m.winner) return;
+    m.teamA.forEach(id => { if (map[id]) { map[id].played++; m.winner === "A" ? map[id].wins++ : map[id].losses++; } });
+    m.teamB.forEach(id => { if (map[id]) { map[id].played++; m.winner === "B" ? map[id].wins++ : map[id].losses++; } });
+  });
+  const sorted = Object.values(map).sort((a, b) => b.wins - a.wins);
+  const groups = [];
+  for (const item of sorted) {
+    const last = groups[groups.length - 1];
+    if (last && last.wins === item.wins) last.players.push(item);
+    else groups.push({ wins: item.wins, players: [item] });
+  }
+  const standings = [], tieGroups = [];
+  let rank = 1;
+  groups.forEach(g => {
+    if (g.players.length === 1) {
+      standings.push({ ...g.players[0], rank, isTied: false, resolved: false });
+      rank++;
+    } else {
+      const key = `${g.wins}:${g.players.map(p => p.id).sort().join("_")}`;
+      const res = tieRes[key];
+      const idSet = new Set(g.players.map(p => p.id));
+      const valid = allDone && Array.isArray(res) && res.length === g.players.length && res.every(id => idSet.has(id)) && new Set(res).size === g.players.length;
+      tieGroups.push({ key, wins: g.wins, startRank: rank, endRank: rank + g.players.length - 1, players: g.players, isResolved: valid, resolution: valid ? res : [] });
+      if (valid) {
+        res.forEach((pid, idx) => standings.push({ ...g.players.find(p => p.id === pid), rank: rank + idx, isTied: false, resolved: true }));
+      } else {
+        g.players.forEach(p => standings.push({ ...p, rank, isTied: true, resolved: false }));
+      }
+      rank += g.players.length;
+    }
+  });
+  const hasUnresolved = allDone && tieGroups.some(g => !g.isResolved);
+  const confirmed = allDone && !hasUnresolved;
+  const rules = getPrizeRules(players.length);
+  return {
+    standings: standings.map(s => ({ ...s, prize: confirmed ? (rules.prizes[s.rank] || 0) : null, isOrg: confirmed ? s.rank === rules.orgRank : false })),
+    tieGroups, doneCount, total: matches.length, remaining: matches.length - doneCount,
+    allDone, hasUnresolved, confirmed, rules
+  };
+}
+
+function createTournament(count = 5, ownerUid = "local-admin", rosterList = null) {
+  const roster = rosterList && rosterList.length ? rosterList : loadRoster();
+  const selected = roster.slice(0, Math.min(count, roster.length));
+  const selectedIds = selected.map(m => m.id);
+  const { matches } = selected.length === count ? generateBestSchedule(selected) : { matches: [] };
+  return {
+    name: "年末サークル ピックルボール大会",
+    playerCount: count,
+    selectedMemberIds: selectedIds,
+    players: selected,
+    matches,
+    matchDurationsByCount: { ...DEFAULT_DURATIONS },
+    matchDurationMinutes: DEFAULT_DURATIONS[count],
+    endCondition: "time",
+    targetScore: 11,
+    scoringSystem: "rally",
+    tieBreakMethod: "extra_match",
+    status: "setup",
+    tieBreakResolutions: {},
+    ownerUid,
+    createdAt: Date.now(),
+    updatedAt: Date.now()
+  };
+}
+
+function ActiveMatchCard({ match, data, pName, canEdit, busyId, onRequestConfirm }) {
+  const durations = data.matchDurationsByCount || DEFAULT_DURATIONS;
+  const durationMin = durations[data.playerCount] ?? data.matchDurationMinutes ?? DEFAULT_DURATIONS[data.playerCount] ?? 7;
+  const durationSec = durationMin * 60;
+  const endCondition = data.endCondition || "time";
+  const targetScore = data.targetScore || 11;
+  const usesTime = endCondition === "time" || endCondition === "hybrid";
+  const usesPoints = endCondition === "points" || endCondition === "hybrid";
+
+  const [elapsed, setElapsed] = useState(0);
+  const [running, setRunning] = useState(false);
+  const [scoreA, setScoreA] = useState(0);
+  const [scoreB, setScoreB] = useState(0);
+  const [isOvertime, setIsOvertime] = useState(false);
+  const [endNotice, setEndNotice] = useState(null);
+
+  const scoreRef = useRef({ a: 0, b: 0 });
+  scoreRef.current = { a: scoreA, b: scoreB };
+
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(() => {
+      setElapsed(prev => {
+        const next = prev + 1;
+        if (usesTime && next >= durationSec) {
+          setRunning(false);
+          playEndNotification();
+          const { a, b } = scoreRef.current;
+          if (a === b) {
+            setIsOvertime(true);
+            setEndNotice({ type: "overtime", leadTeam: null, message: "制限時間終了・同点のため「1点先取の延長戦」に移行しました！" });
+          } else {
+            const lead = a > b ? "A" : "B";
+            setEndNotice({ type: "time", leadTeam: lead, message: `制限時間終了！ ${a} - ${b} で TEAM ${lead} リードです。結果を確定してください。` });
+          }
+          return durationSec;
+        }
+        return next;
+      });
+    }, 1000);
+    return () => clearInterval(t);
+  }, [running, usesTime, durationSec]);
+
+  const remaining = usesTime ? Math.max(0, durationSec - elapsed) : 0;
+
+  const adjustScore = (team, delta) => {
+    const nextA = team === "A" ? Math.max(0, scoreA + delta) : scoreA;
+    const nextB = team === "B" ? Math.max(0, scoreB + delta) : scoreB;
+    setScoreA(nextA);
+    setScoreB(nextB);
+
+    if (isOvertime && delta > 0) {
+      playEndNotification();
+      setEndNotice({ type: "overtime_win", leadTeam: team, message: `延長戦決着！ TEAM ${team} が1点を先取しました。勝利を確定してください！` });
+      if (canEdit) onRequestConfirm({ match, team, scoreA: nextA, scoreB: nextB, elapsed, endReason: "overtime" });
+      return;
+    }
+    if (usesPoints && delta > 0 && (nextA >= targetScore || nextB >= targetScore) && nextA !== nextB) {
+      setRunning(false);
+      playEndNotification();
+      const lead = nextA > nextB ? "A" : "B";
+      setEndNotice({ type: "points", leadTeam: lead, message: `目標得点（${targetScore}点）に到達！ TEAM ${lead} の勝利を確定してください。` });
+    }
+  };
+
+  const resetTimerAndState = () => {
+    setRunning(false); setElapsed(0); setIsOvertime(false); setEndNotice(null);
+  };
+
+  const finishMatch = (team) => {
+    const reason = isOvertime ? "overtime" : endNotice?.type === "points" ? "points" : endNotice?.type === "time" ? "time" : "manual";
+    onRequestConfirm({ match, team, scoreA, scoreB, elapsed, endReason: reason });
+  };
+
+  return (
+    <div className="bg-gradient-to-br from-emerald-800 via-emerald-700 to-teal-800 text-white rounded-2xl p-4 shadow-lg space-y-3.5">
+      <div className="flex justify-between items-center gap-2">
+        <span className="px-3 py-1 rounded-full bg-amber-400 text-slate-950 text-xs font-black">● 現在の試合：第 {match.matchNumber} 試合</span>
+        <span className="text-[11px] font-bold bg-black/25 px-2.5 py-1 rounded-full">
+          {END_CONDITIONS[endCondition]?.label}{usesTime ? `・${durationMin}分` : ""}{usesPoints ? `・${targetScore}点` : ""}
+        </span>
+      </div>
+
+      <div className={`rounded-2xl p-3.5 border ${isOvertime ? "bg-rose-950/90 border-rose-400" : endNotice ? "bg-amber-950/80 border-amber-400" : "bg-slate-950/45 border-white/15"}`}>
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-bold text-emerald-200">{isOvertime ? "⚡ 延長戦（1点先取サドンデス）" : usesTime ? "残り時間" : "経過時間"}</div>
+            <div className={`text-5xl font-black font-mono tracking-wider leading-none mt-1 ${isOvertime ? "text-rose-300 animate-pulse" : usesTime && remaining <= 30 && remaining > 0 ? "text-amber-300" : "text-white"}`}>
+              {usesTime ? fmtSec(remaining) : fmtSec(elapsed)}
+            </div>
+            <div className="text-xs text-emerald-100/90 font-bold mt-1.5">
+              経過 {fmtSec(elapsed)}{usesTime ? ` ／ 制限 ${fmtSec(durationSec)}` : ` ／ 目標 ${targetScore}点`}
+            </div>
+          </div>
+          {canEdit && (
+            <div className="flex flex-col gap-2 shrink-0">
+              <button type="button" disabled={isOvertime} onClick={() => setRunning(r => !r)} className={`px-5 py-3 rounded-xl text-sm font-black shadow active:scale-95 transition disabled:opacity-40 ${running ? "bg-amber-400 text-slate-950" : "bg-emerald-400 text-slate-950"}`}>
+                {running ? "一時停止" : elapsed > 0 ? "再開" : "スタート"}
+              </button>
+              <button type="button" onClick={resetTimerAndState} className="px-4 py-2 rounded-xl text-xs font-bold bg-white/15 text-white active:scale-95">リセット</button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {endNotice && (
+        <div className={`rounded-2xl p-3.5 border-2 shadow-md ${endNotice.type === "overtime" ? "bg-rose-600 border-rose-200 text-white" : "bg-amber-400 border-white text-slate-950"}`}>
+          <div className="font-black text-sm leading-snug">{endNotice.message}</div>
+          {canEdit && endNotice.leadTeam && (
+            <button type="button" disabled={!!busyId} onClick={() => finishMatch(endNotice.leadTeam)} className="mt-2.5 w-full py-3 rounded-xl bg-slate-950 text-white font-black text-sm shadow active:scale-95">
+              TEAM {endNotice.leadTeam} の勝利で確定する
+            </button>
+          )}
+        </div>
+      )}
+
+      {[
+        { k: "A", ids: match.teamA, sc: scoreA, c: "bg-emerald-600", t: "text-emerald-700" },
+        { k: "B", ids: match.teamB, sc: scoreB, c: "bg-sky-600", t: "text-sky-700" }
+      ].map((tm, idx) => (
+        <React.Fragment key={tm.k}>
+          {idx === 1 && <div className="text-center text-xs font-black text-emerald-200 tracking-widest">VS</div>}
+          <div className="bg-white text-slate-900 rounded-2xl p-3.5 shadow-sm space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className={`text-[11px] font-black ${tm.t}`}>TEAM {tm.k}</div>
+                <div className="text-lg font-black leading-tight truncate">{pName(tm.ids[0])} ＆ {pName(tm.ids[1])}</div>
+              </div>
+              {canEdit && (
+                <button type="button" disabled={!!busyId} onClick={() => finishMatch(tm.k)} className={`shrink-0 px-4 py-3 rounded-xl ${tm.c} text-white font-black text-sm shadow active:scale-95`}>
+                  {isOvertime ? `${tm.k} 延長勝利` : `${tm.k} 勝利！`}
+                </button>
+              )}
+            </div>
+            {canEdit && (
+              <div className="flex items-center justify-between bg-slate-50 rounded-xl px-3 py-2 border border-slate-200">
+                <span className="text-xs font-bold text-slate-600">現在スコア{usesPoints ? `（目標${targetScore}点）` : "（任意記録）"}</span>
+                <div className="flex items-center gap-2.5">
+                  <button type="button" onClick={() => adjustScore(tm.k, -1)} className="w-10 h-10 rounded-xl bg-white border border-slate-300 font-black text-lg text-slate-700 active:scale-95">−</button>
+                  <span className="w-8 text-center text-2xl font-black font-mono text-slate-900">{tm.sc}</span>
+                  <button type="button" onClick={() => adjustScore(tm.k, 1)} className={`w-12 h-10 rounded-xl ${tm.c} text-white font-black text-base shadow active:scale-95`}>＋1</button>
+                </div>
+              </div>
+            )}
+          </div>
+        </React.Fragment>
+      ))}
+
+      <div className="bg-black/20 rounded-xl px-3 py-2 flex justify-between text-xs">
+        <span>今回の休憩：</span>
+        <strong>{match.resting.length ? match.resting.map(pName).join("、") : "なし（全員出場）"}</strong>
+      </div>
+    </div>
+  );
+}
+
+// =========================================================================
+// 登録済みメンバー管理＆チェックボックス選択パネル
+// =========================================================================
+function MemberSelectionPanel({ roster, selectedIds, playerCount, canEdit, isLocked, onToggleId, onAddMember, onRenameMember, onDeleteMember }) {
+  const [manageMode, setManageMode] = useState(false);
+  const [newName, setNewName] = useState("");
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedCount = selectedIds.filter(id => roster.some(m => m.id === id)).length;
+  const diff = selectedCount - playerCount;
+  const isMatched = diff === 0;
+
+  return (
+    <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-sm">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <div className="font-black text-sm text-slate-900">参加メンバーを選択（登録済み {roster.length}名）</div>
+          <div className="text-[11px] text-slate-500">登録リストは次回以降も保持されます</div>
+        </div>
+        {canEdit && (
+          <button
+            type="button"
+            onClick={() => setManageMode(v => !v)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-black border transition ${
+              manageMode ? "bg-slate-900 text-white border-slate-900" : "bg-slate-50 text-slate-700 border-slate-300"
+            }`}
+          >
+            {manageMode ? "選択画面に戻る" : "追加・編集・削除"}
+          </button>
+        )}
+      </div>
+
+      {/* 選択状況ステータス */}
+      <div className={`rounded-xl px-3.5 py-2.5 text-xs font-black border flex items-center justify-between ${
+        isMatched
+          ? "bg-emerald-50 border-emerald-300 text-emerald-900"
+          : diff < 0
+          ? "bg-amber-50 border-amber-300 text-amber-900"
+          : "bg-rose-50 border-rose-300 text-rose-900"
+      }`}>
+        <span>現在 {selectedCount} / {playerCount}人 選択中</span>
+        <span>
+          {isMatched
+            ? "✓ 人数一致・開始可能"
+            : diff < 0
+            ? `あと ${Math.abs(diff)}人 選択してください`
+            : `${diff}人 多く選ばれています`}
+        </span>
+      </div>
+
+      {/* メンバー一覧（チェックボックス or 管理編集） */}
+      <div className="space-y-2">
+        {roster.map((m, idx) => {
+          const checked = selectedSet.has(m.id);
+          return (
+            <div
+              key={m.id}
+              className={`rounded-xl border-2 transition ${
+                checked ? "bg-emerald-50/70 border-emerald-500" : "bg-slate-50 border-slate-200"
+              }`}
+            >
+              {manageMode ? (
+                <div className="p-2.5 flex items-center gap-2">
+                  <span className="w-6 h-6 rounded-full bg-slate-200 text-slate-700 text-xs font-black flex items-center justify-center shrink-0">
+                    {idx + 1}
+                  </span>
+                  <input
+                    type="text"
+                    value={m.name}
+                    onChange={e => onRenameMember(m.id, e.target.value)}
+                    className="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-bold"
+                  />
+                  <button
+                    type="button"
+                    disabled={roster.length <= 1 || isLocked}
+                    onClick={() => onDeleteMember(m.id)}
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-100 text-rose-800 text-xs font-black disabled:opacity-40"
+                  >
+                    削除
+                  </button>
+                </div>
+              ) : (
+                <label className={`flex items-center justify-between p-3 cursor-pointer select-none ${isLocked || !canEdit ? "opacity-70 cursor-not-allowed" : ""}`}>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <input
+                      type="checkbox"
+                      disabled={isLocked || !canEdit}
+                      checked={checked}
+                      onChange={() => onToggleId(m.id)}
+                      className="w-5 h-5 accent-emerald-600 rounded shrink-0"
+                    />
+                    <span className="font-black text-base text-slate-900 truncate">{m.name}</span>
+                  </div>
+                  <span className={`text-xs font-black px-2.5 py-1 rounded-lg shrink-0 ${
+                    checked ? "bg-emerald-600 text-white" : "bg-slate-200 text-slate-600"
+                  }`}>
+                    {checked ? "参加" : "不参加"}
+                  </span>
+                </label>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* メンバー追加フォーム（管理モード時） */}
+      {manageMode && canEdit && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!newName.trim()) return;
+            onAddMember(newName.trim());
+            setNewName("");
+          }}
+          className="pt-2 border-t border-slate-200 flex gap-2"
+        >
+          <input
+            type="text"
+            value={newName}
+            onChange={e => setNewName(e.target.value)}
+            placeholder="新しいメンバー名"
+            className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm font-bold"
+          />
+          <button type="submit" className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-black shrink-0">
+            ＋ 追加
+          </button>
+        </form>
+      )}
+    </div>
+  );
+}
+
+// =========================================================================
+// メインアプリケーション
+// =========================================================================
+function App() {
+  const query = useMemo(() => {
+    try { const p = new URLSearchParams(location.search); return { t: p.get("t") || "", m: p.get("mode") || "" }; } catch { return { t: "", m: "" }; }
+  }, []);
+  const [fbReady, setFbReady] = useState(!!window.__FB_SDK__);
+  const [fbCfg, setFbCfg] = useState(getInitFb);
+  const [mode, setMode] = useState(() => (getInitFb() ? "firebase" : "local"));
+  const [role, setRole] = useState(() => (query.m === "view" || (query.t && query.m !== "admin") ? "viewer" : "admin"));
+  const [tId, setTId] = useState(() => {
+    if (query.t) return query.t;
+    const saved = sGet(LS_LAST_ID);
+    if (saved) return saved;
+    const id = genId(); sSet(LS_LAST_ID, id); return id;
+  });
+
+  // 独立して永続保持される登録済みメンバー一覧
+  const [roster, setRoster] = useState(loadRoster);
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [errMsg, setErrMsg] = useState("");
+  const [toast, setToast] = useState("");
+  const [tab, setTab] = useState("match");
+  const [fbUser, setFbUser] = useState(null);
+  const [authDone, setAuthDone] = useState(false);
+  const [email, setEmail] = useState("");
+  const [pass, setPass] = useState("");
+  const [signup, setSignup] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authErr, setAuthErr] = useState("");
+  const [busyId, setBusyId] = useState(null);
+  const [winModal, setWinModal] = useState(null);
+  const [editModal, setEditModal] = useState(null);
+  const [startModal, setStartModal] = useState(false);
+  const [resetModal, setResetModal] = useState(false);
+  const [shareModal, setShareModal] = useState(false);
+  const [fbModal, setFbModal] = useState(false);
+  const [fbInput, setFbInput] = useState("");
+  const [fbInputErr, setFbInputErr] = useState("");
+  const [tieDraft, setTieDraft] = useState({});
+  const bcRef = useRef(null);
+
+  useEffect(() => {
+    if (window.__FB_SDK__) return setFbReady(true);
+    const fn = () => setFbReady(true);
+    window.addEventListener("fb-sdk-ready", fn);
+    return () => window.removeEventListener("fb-sdk-ready", fn);
+  }, []);
+
+  const showToast = useCallback((m) => { setToast(m); setTimeout(() => setToast(v => v === m ? "" : v), 3000); }, []);
+
+  const fb = useMemo(() => {
+    if (mode !== "firebase" || !fbReady || !isValidFb(fbCfg)) return null;
+    try {
+      const sdk = window.__FB_SDK__;
+      const app = sdk.getApps().find(a => a.name === "pb") || sdk.initializeApp(fbCfg, "pb");
+      return { sdk, auth: sdk.getAuth(app), db: sdk.getFirestore(app) };
+    } catch (e) { setErrMsg("Firebase初期化エラー: " + e.message); return null; }
+  }, [mode, fbReady, fbCfg]);
+
+  useEffect(() => {
+    if (!fb) { setAuthDone(true); setFbUser(null); return; }
+    return fb.sdk.onAuthStateChanged(fb.auth, u => { setFbUser(u); setAuthDone(true); });
+  }, [fb]);
+
+  useEffect(() => {
+    setErrMsg(""); setLoading(true);
+    if (mode === "firebase") {
+      if (!fb) return setLoading(false);
+      const ref = fb.sdk.doc(fb.db, "tournaments", tId);
+      return fb.sdk.onSnapshot(ref,
+        s => { setData(s.exists() ? s.data() : null); setLoading(false); },
+        e => { setLoading(false); setErrMsg(e.code === "permission-denied" ? "閲覧権限がありません。" : "通信エラー: " + e.message); }
+      );
+    }
+    const key = LS_DATA_PREFIX + tId;
+    const raw = sGet(key);
+    if (raw) { try { setData(JSON.parse(raw)); } catch {} }
+    else if (role === "admin") { const init = createTournament(5, "local-admin", roster); sSet(key, JSON.stringify(init)); setData(init); }
+    else setData(null);
+    setLoading(false);
+
+    const onSt = (e) => { if (e.key === key && e.newValue) try { setData(JSON.parse(e.newValue)); } catch {} };
+    window.addEventListener("storage", onSt);
+    let bc = null;
+    try {
+      bc = new BroadcastChannel("pb_" + tId); bcRef.current = bc;
+      bc.onmessage = (e) => { if (e.data?.type === "UP") setData(e.data.payload); };
+    } catch {}
+    return () => { window.removeEventListener("storage", onSt); if (bc) bc.close(); bcRef.current = null; };
+  }, [mode, fb, tId, role]);
+
+  const canEdit = useMemo(() => role === "admin" && (mode === "local" || (fbUser && (!data || data.ownerUid === fbUser.uid))), [role, mode, fbUser, data]);
+
+  const save = useCallback(async (next) => {
+    const payload = { ...next, updatedAt: Date.now() };
+    if (mode === "firebase") {
+      if (!fb || !fbUser) throw new Error("ログインしてください");
+      await fb.sdk.setDoc(fb.sdk.doc(fb.db, "tournaments", tId), { ...payload, ownerUid: data?.ownerUid || fbUser.uid, updatedAtServer: fb.sdk.serverTimestamp() });
+    } else {
+      sSet(LS_DATA_PREFIX + tId, JSON.stringify(payload));
+      setData(payload);
+      try { bcRef.current?.postMessage({ type: "UP", payload }); } catch {}
+    }
+  }, [mode, fb, fbUser, tId, data]);
+
+  const selectedIds = useMemo(() => {
+    if (!data) return [];
+    if (Array.isArray(data.selectedMemberIds)) return data.selectedMemberIds;
+    return (data.players || []).map(p => p.id);
+  }, [data]);
+
+  const selectedCount = useMemo(() => {
+    const idSet = new Set(roster.map(m => m.id));
+    return selectedIds.filter(id => idSet.has(id)).length;
+  }, [roster, selectedIds]);
+
+  const isSelectionValid = !!data && selectedCount === data.playerCount && data.matches?.length > 0;
+
+  const pMap = useMemo(() => {
+    const m = {};
+    roster.forEach(p => { m[p.id] = p; });
+    (data?.players || []).forEach(p => { m[p.id] = p; });
+    return m;
+  }, [roster, data]);
+  const pName = (id) => pMap[id]?.name || "未設定";
+
+  const ev = useMemo(() => data ? evaluateSchedule(data.players, data.matches) : null, [data]);
+  const st = useMemo(() => data ? computeStandings(data.players, data.matches, data.tieBreakResolutions || {}) : null, [data]);
+  const pending = useMemo(() => (data?.matches || []).filter(m => m.status !== "completed"), [data]);
+  const curMatch = pending[0] || null, nxtMatch = pending[1] || null;
+  const isView = role === "viewer";
+
+  const durationsMap = data?.matchDurationsByCount || DEFAULT_DURATIONS;
+  const activeDurationMin = durationsMap[data?.playerCount] ?? data?.matchDurationMinutes ?? 7;
+  const activeEndCondition = data?.endCondition || "time";
+  const activeTargetScore = data?.targetScore || 11;
+
+  useEffect(() => { if (isView && tab === "settings") setTab("match"); }, [isView, tab]);
+
+  const shareUrl = useMemo(() => {
+    if (["about:", "blob:", "data:"].includes(location.protocol)) return `?t=${tId}&mode=view`;
+    try { const u = new URL(location.href); u.searchParams.set("t", tId); u.searchParams.set("mode", "view"); return u.toString(); } catch { return `?t=${tId}&mode=view`; }
+  }, [tId]);
+
+  const updatePatch = async (patch) => {
+    if (!canEdit || !data) return;
+    try { setErrMsg(""); await save({ ...data, ...patch }); } catch (e) { setErrMsg("保存失敗: " + e.message); }
+  };
+
+  // 人数変更（選択状態は維持し、一致時のみ対戦表を再生成）
+  const handleCount = async (cnt) => {
+    if (!canEdit || data?.status !== "setup") return;
+    const validIds = selectedIds.filter(id => roster.some(m => m.id === id));
+    const chosen = roster.filter(m => validIds.includes(m.id));
+    const durMap = data.matchDurationsByCount || { ...DEFAULT_DURATIONS };
+    const { matches } = chosen.length === cnt ? generateBestSchedule(chosen) : { matches: [] };
+    await updatePatch({
+      playerCount: cnt,
+      selectedMemberIds: validIds,
+      players: chosen,
+      matches,
+      matchDurationsByCount: durMap,
+      matchDurationMinutes: durMap[cnt] ?? DEFAULT_DURATIONS[cnt],
+      tieBreakResolutions: {}
+    });
+    showToast(`${cnt}人用（初期${durMap[cnt] ?? DEFAULT_DURATIONS[cnt]}分）を選択しました`);
+  };
+
+  // チェックボックスによるメンバー選択・解除
+  const handleToggleMember = async (memberId) => {
+    if (!canEdit || data?.status !== "setup") return;
+    const exists = selectedIds.includes(memberId);
+    const nextIds = exists ? selectedIds.filter(id => id !== memberId) : [...selectedIds, memberId];
+    const cleanIds = nextIds.filter(id => roster.some(m => m.id === id));
+    const chosen = roster.filter(m => cleanIds.includes(m.id));
+    const { matches } = chosen.length === data.playerCount ? generateBestSchedule(chosen) : { matches: [] };
+    await updatePatch({
+      selectedMemberIds: cleanIds,
+      players: chosen,
+      matches,
+      tieBreakResolutions: {}
+    });
+  };
+
+  // 登録済みメンバー管理（追加・名前変更・削除：独立保持）
+  const handleAddMember = (name) => {
+    const newMember = { id: `mem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`, name };
+    const nextRoster = [...roster, newMember];
+    setRoster(nextRoster);
+    saveRosterStorage(nextRoster);
+    showToast(`「${name}」を登録メンバーに追加しました`);
+  };
+
+  const handleRenameMember = async (memberId, newName) => {
+    const nextRoster = roster.map(m => (m.id === memberId ? { ...m, name: newName } : m));
+    setRoster(nextRoster);
+    saveRosterStorage(nextRoster);
+    if (canEdit && data && data.players.some(p => p.id === memberId)) {
+      const nextPlayers = data.players.map(p => (p.id === memberId ? { ...p, name: newName } : p));
+      await updatePatch({ players: nextPlayers });
+    }
+  };
+
+  const handleDeleteMember = async (memberId) => {
+    if (roster.length <= 1 || data?.status !== "setup") return;
+    const nextRoster = roster.filter(m => m.id !== memberId);
+    setRoster(nextRoster);
+    saveRosterStorage(nextRoster);
+    if (canEdit && data && selectedIds.includes(memberId)) {
+      const nextIds = selectedIds.filter(id => id !== memberId);
+      const chosen = nextRoster.filter(m => nextIds.includes(m.id));
+      const { matches } = chosen.length === data.playerCount ? generateBestSchedule(chosen) : { matches: [] };
+      await updatePatch({ selectedMemberIds: nextIds, players: chosen, matches, tieBreakResolutions: {} });
+    }
+    showToast("登録メンバーから削除しました");
+  };
+
+  const handleDurationForCount = async (cnt, delta) => {
+    if (!canEdit || data?.status !== "setup") return;
+    const curMap = data.matchDurationsByCount || { ...DEFAULT_DURATIONS };
+    const nextVal = Math.max(1, Math.min(30, (curMap[cnt] ?? DEFAULT_DURATIONS[cnt]) + delta));
+    const nextMap = { ...curMap, [cnt]: nextVal };
+    const patch = { matchDurationsByCount: nextMap };
+    if (data.playerCount === cnt) patch.matchDurationMinutes = nextVal;
+    await updatePatch(patch);
+  };
+
+  const handleWin = async (payload) => {
+    const { match, team, scoreA, scoreB, elapsed, endReason } = payload;
+    if (!canEdit || !data || busyId) return;
+    setBusyId(match.id); setErrMsg("");
+    const matchPatch = {
+      status: "completed",
+      winner: team,
+      scoreA: (scoreA > 0 || scoreB > 0) ? scoreA : null,
+      scoreB: (scoreA > 0 || scoreB > 0) ? scoreB : null,
+      elapsedSeconds: elapsed ?? null,
+      endReason: endReason || "manual",
+      completedAt: Date.now()
+    };
+    try {
+      if (mode === "firebase" && fb) {
+        const ref = fb.sdk.doc(fb.db, "tournaments", tId);
+        await fb.sdk.runTransaction(fb.db, async (tx) => {
+          const snap = await tx.get(ref);
+          const latest = snap.data();
+          const tgt = latest.matches.find(m => m.id === match.id);
+          if (!tgt || tgt.status === "completed") throw new Error("既に結果登録済みです（二重登録防止）");
+          const nm = latest.matches.map(m => m.id === match.id ? { ...m, ...matchPatch } : m);
+          const ni = computeStandings(latest.players, nm, {});
+          tx.update(ref, { matches: nm, status: ni.confirmed ? "completed" : "in_progress", tieBreakResolutions: {}, updatedAt: Date.now() });
+        });
+      } else {
+        const tgt = data.matches.find(m => m.id === match.id);
+        if (!tgt || tgt.status === "completed") throw new Error("既に結果登録済みです（二重登録防止）");
+        const nm = data.matches.map(m => m.id === match.id ? { ...m, ...matchPatch } : m);
+        const ni = computeStandings(data.players, nm, {});
+        await save({ ...data, matches: nm, status: ni.confirmed ? "completed" : "in_progress", tieBreakResolutions: {} });
+      }
+      setWinModal(null); showToast("試合結果を確定・登録しました");
+    } catch (e) { setErrMsg(e.message); setWinModal(null); }
+    finally { setBusyId(null); }
+  };
+
+  const handleEdit = async (matchId, winner, scA, scB) => {
+    if (!canEdit || !data) return;
+    const nm = data.matches.map(m => {
+      if (m.id !== matchId) return m;
+      if (!winner) return { ...m, status: "pending", winner: null, scoreA: null, scoreB: null, elapsedSeconds: null, endReason: null, completedAt: null };
+      return { ...m, status: "completed", winner, scoreA: scA, scoreB: scB, completedAt: Date.now() };
+    });
+    const ni = computeStandings(data.players, nm, {});
+    await updatePatch({ matches: nm, status: ni.confirmed ? "completed" : "in_progress", tieBreakResolutions: {} });
+    setTieDraft({}); setEditModal(null); showToast(winner ? "結果を修正しました" : "結果を取り消しました");
+  };
+
+  const handleNewTournament = () => {
+    const newId = genId();
+    sSet(LS_LAST_ID, newId);
+    setTId(newId);
+    if (mode === "local") {
+      const init = createTournament(data?.playerCount || 5, "local-admin", roster);
+      sSet(LS_DATA_PREFIX + newId, JSON.stringify(init));
+      setData(init);
+    }
+    showToast("登録済みメンバーを保持したまま新しい大会を作成しました");
+  };
+
+  const needsAuth = role === "admin" && mode === "firebase" && authDone && !fbUser;
+
+  return (
+    <div className="min-h-screen max-w-md mx-auto bg-slate-100 flex flex-col">
+      <header className="sticky top-0 z-30 bg-slate-900 text-white shadow">
+        <div className={`px-3 py-1.5 text-[11px] font-bold flex justify-between ${isView ? "bg-emerald-700 text-white" : "bg-amber-400 text-slate-950"}`}>
+          <span>{isView ? "メンバー閲覧モード（読み取り専用）" : "幹事（管理者）モード"}</span>
+          <span>{mode === "firebase" ? "☁️ Firebase同期" : "📱 ローカル試用"}</span>
+        </div>
+        <div className="px-4 py-2.5 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h1 className="font-black text-base truncate">{data?.name || "ピックルボール大会"}</h1>
+            <div className="text-[11px] text-slate-300">ID: {tId} • {data ? (data.status === "setup" ? "準備中" : data.status === "completed" ? "終了" : "進行中") : "-"}</div>
+          </div>
+          <div className="flex gap-1.5 shrink-0">
+            <button type="button" onClick={() => setShareModal(true)} className="px-2.5 py-2 rounded-xl bg-white/15 text-xs font-bold">共有</button>
+            <button type="button" onClick={() => setRole(isView ? "admin" : "viewer")} className="px-2.5 py-2 rounded-xl bg-white/10 text-xs font-bold">{isView ? "幹事へ" : "閲覧画面"}</button>
+          </div>
+        </div>
+      </header>
+
+      {mode === "local" && (
+        <div className="mx-3 mt-3 px-3 py-2 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 flex items-center justify-between gap-2">
+          <span><strong>ローカル試用モード：</strong>複数スマホ同期はFirebase設定後に有効になります。</span>
+          <button type="button" onClick={() => setFbModal(true)} className="shrink-0 px-2.5 py-1 rounded-lg bg-sky-700 text-white font-bold">設定</button>
+        </div>
+      )}
+
+      {errMsg && (
+        <div className="mx-3 mt-3 p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs flex justify-between gap-2">
+          <span className="font-bold">{errMsg}</span>
+          <button type="button" onClick={() => setErrMsg("")} className="font-black">✕</button>
+        </div>
+      )}
+
+      <main className="flex-1 px-3 py-4 safe-pb space-y-4">
+        {loading ? (
+          <div className="bg-white rounded-2xl p-8 text-center text-sm font-bold text-slate-500">読み込み中...</div>
+        ) : needsAuth ? (
+          <div className="bg-white rounded-2xl border p-5 space-y-3">
+            <div className="font-black text-lg">幹事（管理者）ログイン</div>
+            {authErr && <div className="p-2.5 bg-rose-50 text-rose-800 text-xs rounded-xl font-bold">{authErr}</div>}
+            <form onSubmit={async (e) => {
+              e.preventDefault(); setAuthErr(""); setAuthBusy(true);
+              try {
+                if (signup) await fb.sdk.createUserWithEmailAndPassword(fb.auth, email.trim(), pass);
+                else await fb.sdk.signInWithEmailAndPassword(fb.auth, email.trim(), pass);
+              } catch (er) { setAuthErr(er.message); } finally { setAuthBusy(false); }
+            }} className="space-y-3">
+              <input type="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="メールアドレス" className="w-full rounded-xl border px-3 py-3 text-base" />
+              <input type="password" required value={pass} onChange={e => setPass(e.target.value)} placeholder="パスワード（6文字以上）" className="w-full rounded-xl border px-3 py-3 text-base" />
+              <button disabled={authBusy} className="w-full py-3.5 rounded-xl bg-emerald-600 text-white font-black">{signup ? "新規登録して開始" : "ログイン"}</button>
+            </form>
+            <div className="flex justify-between text-xs pt-2">
+              <button type="button" onClick={() => setSignup(v => !v)} className="text-emerald-700 font-bold underline">{signup ? "ログインへ" : "新規登録へ"}</button>
+              <button type="button" onClick={() => setRole("viewer")} className="text-slate-600 font-bold">閲覧画面へ →</button>
+            </div>
+          </div>
+        ) : !data ? (
+          <div className="bg-white rounded-2xl border p-6 text-center space-y-3">
+            <div className="font-black">大会データが見つかりません</div>
+            {!isView && mode === "firebase" && fbUser && (
+              <button type="button" onClick={() => save(createTournament(5, fbUser.uid, roster))} className="w-full py-3 rounded-xl bg-emerald-600 text-white font-black text-sm">このURLで大会を新規作成</button>
+            )}
+          </div>
+        ) : tab === "match" ? (
+          data.status === "setup" ? (
+            <>
+              <div className="bg-gradient-to-br from-emerald-700 to-teal-800 text-white rounded-2xl p-5 shadow space-y-2.5">
+                <span className="px-2.5 py-1 rounded-full bg-white/20 text-xs font-bold">大会開始前の準備</span>
+                <h2 className="text-xl font-black">{data.name}</h2>
+                <p className="text-xs text-emerald-100 leading-relaxed">
+                  指定 {data.playerCount}人 ／ 選択中 {selectedCount}人 ／ {END_CONDITIONS[activeEndCondition]?.label}
+                  {activeEndCondition !== "points" ? `（${activeDurationMin}分）` : ""}
+                  {activeEndCondition !== "time" ? `（目標${activeTargetScore}点）` : ""}
+                </p>
+              </div>
+
+              {!isView ? (
+                <>
+                  {/* 手順1：参加人数を選択 */}
+                  <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2 shadow-sm">
+                    <div className="font-black text-sm text-slate-900">1. 参加人数を選択</div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {[4, 5, 6].map(c => (
+                        <button
+                          key={c}
+                          type="button"
+                          disabled={!canEdit}
+                          onClick={() => handleCount(c)}
+                          className={`py-2.5 rounded-xl font-black border-2 transition ${
+                            data.playerCount === c ? "bg-emerald-600 border-emerald-600 text-white shadow-sm" : "bg-slate-50 border-slate-200 text-slate-800"
+                          }`}
+                        >
+                          {c}人<span className="block text-[10px] font-bold opacity-85">初期{DEFAULT_DURATIONS[c]}分</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* 手順2：登録済みメンバーからチェック選択 */}
+                  <MemberSelectionPanel
+                    roster={roster}
+                    selectedIds={selectedIds}
+                    playerCount={data.playerCount}
+                    canEdit={canEdit}
+                    isLocked={false}
+                    onToggleId={handleToggleMember}
+                    onAddMember={handleAddMember}
+                    onRenameMember={handleRenameMember}
+                    onDeleteMember={handleDeleteMember}
+                  />
+
+                  {/* 手順3：大会開始 */}
+                  <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2.5 shadow-sm">
+                    <button
+                      type="button"
+                      disabled={!isSelectionValid || !canEdit}
+                      onClick={() => setStartModal(true)}
+                      className="w-full py-4 rounded-xl bg-amber-400 text-slate-950 font-black text-base shadow active:scale-95 transition disabled:bg-slate-200 disabled:text-slate-400 disabled:shadow-none"
+                    >
+                      {isSelectionValid
+                        ? `大会を開始する（${data.playerCount}人で確定）`
+                        : `参加人数（${data.playerCount}人）と一致すると開始できます`}
+                    </button>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button type="button" onClick={() => setTab("schedule")} className="py-2.5 rounded-xl bg-slate-100 text-slate-800 font-bold text-xs">
+                        対戦表を確認 ({data.matches.length}試合)
+                      </button>
+                      <button type="button" onClick={() => setTab("settings")} className="py-2.5 rounded-xl bg-slate-100 text-slate-800 font-bold text-xs">
+                        試合時間・終了条件設定
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="bg-white rounded-2xl border p-4 space-y-2">
+                  <div className="font-bold text-sm">参加予定メンバー（{data.players.length}名）</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {data.players.map((p, i) => (
+                      <div key={p.id} className="bg-slate-50 rounded-xl px-3 py-2 border text-sm font-bold flex items-center gap-2">
+                        <span className="w-6 h-6 rounded-full bg-emerald-600 text-white text-xs flex items-center justify-center">{i + 1}</span>{p.name}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="bg-white rounded-2xl border p-4">
+                <div className="flex justify-between text-xs font-bold mb-1.5">
+                  <span>進行状況</span>
+                  <span className="text-emerald-700">完了 {st.doneCount} / {st.total}試合（残り {st.remaining}試合）</span>
+                </div>
+                <div className="h-3 bg-slate-100 rounded-full overflow-hidden">
+                  <div className="h-full bg-emerald-600 transition-all" style={{ width: `${Math.round((st.doneCount / Math.max(1, st.total)) * 100)}%` }} />
+                </div>
+              </div>
+
+              {curMatch ? (
+                <ActiveMatchCard
+                  key={curMatch.id}
+                  match={curMatch}
+                  data={data}
+                  pName={pName}
+                  canEdit={canEdit}
+                  busyId={busyId}
+                  onRequestConfirm={setWinModal}
+                />
+              ) : (
+                <div className={`rounded-2xl p-5 text-white ${st.confirmed ? "bg-amber-500" : "bg-indigo-700"}`}>
+                  <div className="font-black text-lg">{st.confirmed ? "🏆 全試合終了・最終順位確定！" : "全試合終了（同率決着待ち）"}</div>
+                  <button type="button" onClick={() => setTab("standings")} className="mt-3 w-full py-3 rounded-xl bg-white text-slate-900 font-black text-sm">
+                    {st.confirmed ? "最終順位・賞金・次回幹事を見る" : "同率順位を決定する →"}
+                  </button>
+                </div>
+              )}
+
+              {nxtMatch && (
+                <div className="bg-white rounded-2xl border p-4">
+                  <div className="flex justify-between text-xs text-slate-500 font-bold mb-2">
+                    <span>次の試合：第 {nxtMatch.matchNumber} 試合</span>
+                    <span>休憩：{nxtMatch.resting.length ? nxtMatch.resting.map(pName).join("、") : "なし"}</span>
+                  </div>
+                  <div className="bg-slate-50 rounded-xl p-3 flex items-center justify-between text-sm font-bold">
+                    <span className="flex-1 text-center">{pName(nxtMatch.teamA[0])}・{pName(nxtMatch.teamA[1])}</span>
+                    <span className="text-xs text-slate-400 px-2">VS</span>
+                    <span className="flex-1 text-center">{pName(nxtMatch.teamB[0])}・{pName(nxtMatch.teamB[1])}</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="bg-white rounded-2xl border p-4">
+                <div className="flex justify-between mb-2">
+                  <span className="font-bold text-sm">{st.confirmed ? "最終順位" : "現在の順位（速報）"}</span>
+                  <button type="button" onClick={() => setTab("standings")} className="text-xs font-bold text-emerald-700">詳細 →</button>
+                </div>
+                <div className="divide-y">
+                  {st.standings.map(s => (
+                    <div key={s.id} className="py-2 flex justify-between items-center text-sm">
+                      <div className="flex items-center gap-2 font-bold">
+                        <span className={`w-7 h-7 rounded-lg text-xs font-black flex items-center justify-center ${s.rank === 1 ? "bg-amber-400" : s.rank === 2 ? "bg-slate-300" : "bg-slate-100"}`}>{s.rank}位</span>
+                        <span>{s.name}</span>
+                      </div>
+                      <span className="font-bold"><span className="text-emerald-700">{s.wins}勝</span> <span className="text-slate-400 text-xs">{s.losses}敗</span></span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {canEdit && st.doneCount > 0 && (
+                <div className="bg-white rounded-2xl border p-4 space-y-2">
+                  <div className="text-xs font-bold text-slate-500">登録済み試合（タップで修正・取消）</div>
+                  {data.matches.filter(m => m.status === "completed").map(m => (
+                    <button key={m.id} type="button" onClick={() => setEditModal({ ...m, draftA: m.scoreA ?? 0, draftB: m.scoreB ?? 0 })} className="w-full bg-slate-50 border rounded-xl p-2.5 flex justify-between items-center text-xs font-bold text-left">
+                      <span>
+                        第{m.matchNumber}試合：{pName(m.teamA[0])}・{pName(m.teamA[1])} vs {pName(m.teamB[0])}・{pName(m.teamB[1])}
+                        {m.scoreA != null && m.scoreB != null ? `（${m.scoreA}-${m.scoreB}）` : ""}
+                      </span>
+                      <span className="shrink-0 ml-2 text-emerald-700">{m.winner}勝・修正</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
+          )
+        ) : tab === "standings" ? (
+          <>
+            <div className={`rounded-2xl p-4 border ${st.confirmed ? "bg-amber-50 border-amber-300" : "bg-white"}`}>
+              <div className="font-black text-base mb-2">🏆 賞金・次回幹事（{data.playerCount}人ルール）</div>
+              {st.confirmed ? (
+                <div className="space-y-2">
+                  {st.standings.filter(s => s.prize > 0 || s.isOrg).map(s => (
+                    <div key={s.id} className="bg-white rounded-xl p-3 border border-amber-200 flex justify-between items-center">
+                      <span className="font-black">{s.rank}位 {s.name}</span>
+                      <div className="flex gap-2">
+                        {s.prize > 0 && <span className="px-2.5 py-1 rounded-full bg-amber-400 text-xs font-black">賞金 {s.prize.toLocaleString()}円</span>}
+                        {s.isOrg && <span className="px-2.5 py-1 rounded-full bg-rose-600 text-white text-xs font-black">次回幹事</span>}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-xs text-slate-700 bg-slate-50 p-3 rounded-xl">
+                  <div className="font-bold mb-1">{!st.allDone ? "⏳ 全試合終了後に確定表示されます" : "⚠️ 同率順位が未解決のため確定表示されません"}</div>
+                  <div>{st.rules.text}</div>
+                </div>
+              )}
+            </div>
+
+            {st.allDone && st.tieGroups.length > 0 && (
+              <div className="bg-indigo-50 border-2 border-indigo-300 rounded-2xl p-4 space-y-3">
+                <div className="font-black text-sm">同率順位の決着（{TIE_METHODS[data.tieBreakMethod]?.label}）</div>
+                {st.tieGroups.map(g => {
+                  const draft = tieDraft[g.key] || [];
+                  return (
+                    <div key={g.key} className="bg-white rounded-xl p-3 border space-y-2">
+                      <div className="font-bold text-sm flex justify-between">
+                        <span>{g.startRank}〜{g.endRank}位 同率（{g.wins}勝）</span>
+                        <span className="text-xs">{g.isResolved ? "確定済" : "未確定"}</span>
+                      </div>
+                      {g.isResolved ? (
+                        <div className="space-y-1">
+                          {g.resolution.map((pid, idx) => <div key={pid} className="text-sm font-bold bg-slate-50 px-3 py-1.5 rounded-lg">{g.startRank + idx}位：{pName(pid)}</div>)}
+                          {canEdit && <button type="button" onClick={async () => { const nr = { ...(data.tieBreakResolutions || {}) }; delete nr[g.key]; await updatePatch({ tieBreakResolutions: nr, status: "in_progress" }); }} className="text-xs text-rose-700 font-bold underline">取り消す</button>}
+                        </div>
+                      ) : canEdit ? (
+                        <div className="space-y-2">
+                          <div className="text-xs text-slate-600">上位になった順にタップ：</div>
+                          {g.players.map(pl => {
+                            const pos = draft.indexOf(pl.id);
+                            return (
+                              <button key={pl.id} type="button" onClick={() => setTieDraft(p => {
+                                const c = p[g.key] || [];
+                                return { ...p, [g.key]: c.includes(pl.id) ? c.filter(x => x !== pl.id) : c.length < g.players.length ? [...c, pl.id] : c };
+                              })} className={`w-full px-3 py-2.5 rounded-xl border-2 flex justify-between text-sm font-bold ${pos !== -1 ? "bg-indigo-600 border-indigo-600 text-white" : "bg-slate-50"}`}>
+                                <span>{pl.name}</span>
+                                <span>{pos !== -1 ? `${g.startRank + pos}位` : "選択"}</span>
+                              </button>
+                            );
+                          })}
+                          <button type="button" disabled={draft.length !== g.players.length} onClick={async () => {
+                            const nr = { ...(data.tieBreakResolutions || {}), [g.key]: draft };
+                            const ni = computeStandings(data.players, data.matches, nr);
+                            await updatePatch({ tieBreakResolutions: nr, status: ni.confirmed ? "completed" : "in_progress" });
+                          }} className="w-full py-2.5 rounded-xl bg-indigo-600 text-white font-black text-sm disabled:opacity-40">確定する</button>
+                        </div>
+                      ) : <div className="text-xs text-slate-600">幹事の結果登録待ち</div>}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="bg-white rounded-2xl border divide-y">
+              <div className="px-4 py-3 font-bold text-sm">個人成績</div>
+              {st.standings.map(s => (
+                <div key={s.id} className="px-4 py-3 flex justify-between items-center">
+                  <div className="flex items-center gap-3">
+                    <span className={`w-9 h-9 rounded-xl font-black text-sm flex items-center justify-center ${s.rank === 1 ? "bg-amber-400" : s.rank === 2 ? "bg-slate-300" : "bg-slate-100"}`}>{s.rank}位</span>
+                    <div>
+                      <div className="font-black text-base">{s.name}</div>
+                      <div className="text-xs text-slate-500">出場 {s.played}試合 {s.prize > 0 ? `・賞金${s.prize.toLocaleString()}円` : ""} {s.isOrg ? "・次回幹事" : ""}</div>
+                    </div>
+                  </div>
+                  <div className="flex gap-2 font-black text-sm">
+                    <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800">{s.wins}勝</span>
+                    <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700">{s.losses}敗</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        ) : tab === "schedule" ? (
+          data.matches.length === 0 ? (
+            <div className="bg-amber-50 border border-amber-300 rounded-2xl p-5 space-y-3 text-center">
+              <div className="font-black text-sm text-amber-950">対戦表がまだ生成されていません</div>
+              <p className="text-xs text-amber-900">
+                選択人数（現在 {selectedCount}人）と指定した参加人数（{data.playerCount}人）が一致すると、選択したメンバーで自動的に対戦表を生成します。
+              </p>
+              {!isView && (
+                <button type="button" onClick={() => setTab("match")} className="px-4 py-2.5 rounded-xl bg-amber-400 text-slate-950 font-black text-xs">
+                  メンバー選択画面に戻る
+                </button>
+              )}
+            </div>
+          ) : (
+            <>
+              <div className={`rounded-2xl p-4 border space-y-2 ${ev.isOptimal ? "bg-emerald-50 border-emerald-200" : "bg-amber-50 border-amber-300"}`}>
+                <div className="flex justify-between items-center">
+                  <span className="font-black text-sm">{ev.isOptimal ? "✓ 組み合わせ公平性：最適" : "⚠ 公平性チェック"}</span>
+                  {canEdit && data.status === "setup" && (
+                    <button type="button" onClick={async () => { const { matches } = generateBestSchedule(data.players); await updatePatch({ matches }); showToast("組み合わせを再生成しました"); }} className="px-3 py-1 rounded-lg bg-white border border-emerald-400 text-xs font-black text-emerald-800">再生成</button>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <div className="bg-white/80 rounded-lg p-2">試合数：<strong>{data.matches.length}試合</strong></div>
+                  <div className="bg-white/80 rounded-lg p-2">出場/休憩：<strong>各{ev.minP}回 / 各{ev.minR}回</strong></div>
+                  <div className="bg-white/80 rounded-lg p-2">ペア重複：<strong>{ev.dupPair}回 ({ev.usedPairs}/{ev.totalPairs})</strong></div>
+                  <div className="bg-white/80 rounded-lg p-2">連続休憩：<strong>{ev.consecRest}件</strong></div>
+                </div>
+                {ev.issues.length > 0 && <ul className="text-xs text-amber-900 list-disc pl-4">{ev.issues.map((x, i) => <li key={i}>{x}</li>)}</ul>}
+              </div>
+              {data.matches.map(m => (
+                <div key={m.id} className="bg-white rounded-2xl border p-4 space-y-2">
+                  <div className="flex justify-between text-xs font-bold">
+                    <span>第 {m.matchNumber} 試合{m.status === "completed" ? `（終了${m.elapsedSeconds != null ? `・${fmtSec(m.elapsedSeconds)}` : ""}）` : ""}</span>
+                    <span className="text-slate-500">休憩：{m.resting.length ? m.resting.map(pName).join("、") : "なし"}</span>
+                  </div>
+                  <div className="grid grid-cols-11 items-center text-center text-sm font-bold">
+                    <div className={`col-span-5 p-2 rounded-xl border ${m.winner === "A" ? "bg-emerald-50 border-emerald-400 text-emerald-900" : "bg-slate-50"}`}>
+                      {pName(m.teamA[0])}<br/>{pName(m.teamA[1])}
+                      {m.scoreA != null && <div className="text-base font-black mt-0.5">{m.scoreA}</div>}
+                      {m.winner === "A" && <div className="text-[10px]">★ WIN</div>}
+                    </div>
+                    <div className="col-span-1 text-xs text-slate-400">VS</div>
+                    <div className={`col-span-5 p-2 rounded-xl border ${m.winner === "B" ? "bg-sky-50 border-sky-400 text-sky-900" : "bg-slate-50"}`}>
+                      {pName(m.teamB[0])}<br/>{pName(m.teamB[1])}
+                      {m.scoreB != null && <div className="text-base font-black mt-0.5">{m.scoreB}</div>}
+                      {m.winner === "B" && <div className="text-[10px]">★ WIN</div>}
+                    </div>
+                  </div>
+                  {canEdit && m.status === "completed" && (
+                    <button type="button" onClick={() => setEditModal({ ...m, draftA: m.scoreA ?? 0, draftB: m.scoreB ?? 0 })} className="text-xs font-bold text-slate-600 underline">結果を修正・取消</button>
+                  )}
+                </div>
+              ))}
+            </>
+          )
+        ) : tab === "rules" ? (
+          <div className="bg-white rounded-2xl border p-4 space-y-3">
+            <h2 className="font-black text-base">ピックルボール基本ルール</h2>
+            <ul className="space-y-2 text-xs text-slate-700">
+              <li className="bg-slate-50 p-3 rounded-xl"><strong>1. 2対2のダブルス</strong>：毎試合ペアを変えて個人の勝利数を競います。</li>
+              <li className="bg-slate-50 p-3 rounded-xl"><strong>2. アンダーハンドサーブ</strong>：腰より下でパドルを振り上げて打ちます。</li>
+              <li className="bg-slate-50 p-3 rounded-xl"><strong>3. サーブは対角線に入れる</strong>：クロスコートのサービスボックスに入れます。</li>
+              <li className="bg-slate-50 p-3 rounded-xl"><strong>4. 2バウンドルール</strong>：サーブとレシーブ後の返球はワンバウンドさせます。</li>
+              <li className="bg-slate-50 p-3 rounded-xl"><strong>5. 3打目以降はボレー可能</strong>：双方1バウンド返球後はボレー解禁です。</li>
+              <li className="bg-slate-50 p-3 rounded-xl"><strong>6. キッチン内でのボレー禁止</strong>：ノンボレーゾーン内に足を入れたボレーは反則です。</li>
+            </ul>
+            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs space-y-1">
+              <div className="font-black text-emerald-900">採用ルール：{SCORING[data.scoringSystem]?.label}</div>
+              <div>終了条件：{END_CONDITIONS[activeEndCondition]?.label}（{activeEndCondition !== "points" ? `${activeDurationMin}分` : ""}{activeEndCondition === "hybrid" ? " または " : ""}{activeEndCondition !== "time" ? `${activeTargetScore}点先取` : ""}）</div>
+              <div>時間切れで同点の場合は<strong>1点先取の延長戦</strong>を行います。</div>
+              <div>同率時：{TIE_METHODS[data.tieBreakMethod]?.label}</div>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="bg-white rounded-2xl border p-4 space-y-4">
+              <div className="font-black text-base">大会設定</div>
+              <div>
+                <label className="text-xs font-bold text-slate-600">大会名</label>
+                <input type="text" disabled={!canEdit} value={data.name} onChange={e => updatePatch({ name: e.target.value })} className="w-full mt-1 rounded-xl border px-3 py-2 text-base font-bold" />
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-slate-600">1. 参加人数（開始後は固定）</label>
+                <div className="grid grid-cols-3 gap-2 mt-1">
+                  {[4, 5, 6].map(c => (
+                    <button key={c} type="button" disabled={data.status !== "setup" || !canEdit} onClick={() => handleCount(c)} className={`py-2.5 rounded-xl font-black border-2 ${data.playerCount === c ? "bg-emerald-600 border-emerald-600 text-white" : "bg-slate-50"} disabled:opacity-60`}>
+                      {c}人<span className="block text-[10px] font-bold opacity-85">初期{DEFAULT_DURATIONS[c]}分</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 登録済みメンバーチェック＆管理 */}
+              <MemberSelectionPanel
+                roster={roster}
+                selectedIds={selectedIds}
+                playerCount={data.playerCount}
+                canEdit={canEdit}
+                isLocked={data.status !== "setup"}
+                onToggleId={handleToggleMember}
+                onAddMember={handleAddMember}
+                onRenameMember={handleRenameMember}
+                onDeleteMember={handleDeleteMember}
+              />
+
+              <div className="bg-slate-50 rounded-xl p-3 border space-y-2">
+                <label className="text-xs font-bold text-slate-700 block">人数別の1試合制限時間（大会開始前に変更可能）</label>
+                {[4, 5, 6].map(c => {
+                  const val = durationsMap[c] ?? DEFAULT_DURATIONS[c];
+                  const active = data.playerCount === c;
+                  return (
+                    <div key={c} className={`flex items-center justify-between px-3 py-2 rounded-xl border ${active ? "bg-emerald-50 border-emerald-400" : "bg-white border-slate-200"}`}>
+                      <span className="text-xs font-black text-slate-800">{c}人時{active ? "（適用中）" : ""} <span className="text-slate-400 font-normal">初期{DEFAULT_DURATIONS[c]}分</span></span>
+                      <div className="flex items-center gap-2">
+                        <button type="button" disabled={data.status !== "setup" || !canEdit} onClick={() => handleDurationForCount(c, -1)} className="w-8 h-8 rounded-lg bg-white border font-black disabled:opacity-40">−</button>
+                        <span className="w-10 text-center text-sm font-black">{val}分</span>
+                        <button type="button" disabled={data.status !== "setup" || !canEdit} onClick={() => handleDurationForCount(c, 1)} className="w-8 h-8 rounded-lg bg-white border font-black disabled:opacity-40">＋</button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-slate-600">試合の終了条件</label>
+                <div className="space-y-1.5 mt-1">
+                  {Object.values(END_CONDITIONS).map(ec => (
+                    <button key={ec.id} type="button" disabled={data.status !== "setup" || !canEdit} onClick={() => updatePatch({ endCondition: ec.id })} className={`w-full text-left p-2.5 rounded-xl border text-xs disabled:opacity-60 ${activeEndCondition === ec.id ? "bg-emerald-50 border-emerald-600" : "bg-slate-50"}`}>
+                      <div className="font-black text-slate-900">{ec.label}</div>
+                      <div className="text-slate-600 mt-0.5">{ec.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {(activeEndCondition === "points" || activeEndCondition === "hybrid") && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 space-y-2">
+                  <label className="text-xs font-black text-amber-950 block">目標得点の設定</label>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex gap-1.5">
+                      {[7, 11, 15].map(pt => (
+                        <button key={pt} type="button" disabled={data.status !== "setup" || !canEdit} onClick={() => updatePatch({ targetScore: pt })} className={`px-3 py-1.5 rounded-lg text-xs font-black border ${activeTargetScore === pt ? "bg-amber-500 text-white border-amber-600" : "bg-white"} disabled:opacity-50`}>{pt}点</button>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button type="button" disabled={data.status !== "setup" || !canEdit} onClick={() => updatePatch({ targetScore: Math.max(1, activeTargetScore - 1) })} className="w-8 h-8 rounded-lg bg-white border font-black disabled:opacity-40">−</button>
+                      <span className="w-10 text-center text-sm font-black">{activeTargetScore}点</span>
+                      <button type="button" disabled={data.status !== "setup" || !canEdit} onClick={() => updatePatch({ targetScore: Math.min(30, activeTargetScore + 1) })} className="w-8 h-8 rounded-lg bg-white border font-black disabled:opacity-40">＋</button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label className="text-xs font-bold text-slate-600">得点方式</label>
+                <div className="space-y-1.5 mt-1">
+                  {Object.values(SCORING).map(s => (
+                    <button key={s.id} type="button" onClick={() => updatePatch({ scoringSystem: s.id })} className={`w-full text-left p-2.5 rounded-xl border text-xs ${data.scoringSystem === s.id ? "bg-emerald-50 border-emerald-600 font-bold" : "bg-slate-50"}`}>{s.label}</button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label className="text-xs font-bold text-slate-600">同率時の決定方法</label>
+                <div className="space-y-1.5 mt-1">
+                  {Object.values(TIE_METHODS).map(m => (
+                    <button key={m.id} type="button" onClick={() => updatePatch({ tieBreakMethod: m.id })} className={`w-full text-left p-2.5 rounded-xl border text-xs ${data.tieBreakMethod === m.id ? "bg-indigo-50 border-indigo-600 font-bold" : "bg-slate-50"}`}>{m.label}</button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border p-4 space-y-2">
+              {data.status === "setup" ? (
+                <button type="button" disabled={!isSelectionValid || !canEdit} onClick={() => setStartModal(true)} className="w-full py-3.5 rounded-xl bg-emerald-600 text-white font-black disabled:bg-slate-200 disabled:text-slate-400">
+                  {isSelectionValid ? "大会を開始する" : `選択人数（${selectedCount}/${data.playerCount}人）を一致させてください`}
+                </button>
+              ) : (
+                <button type="button" onClick={() => setResetModal(true)} className="w-full py-3.5 rounded-xl bg-rose-600 text-white font-black">大会をリセットする</button>
+              )}
+              <button type="button" onClick={handleNewTournament} className="w-full py-2.5 rounded-xl border border-slate-300 text-slate-700 text-xs font-bold">新しい大会を作成（登録メンバー保持）</button>
+              <button type="button" onClick={() => setFbModal(true)} className="w-full py-2.5 rounded-xl bg-slate-900 text-white text-xs font-bold">Firebaseクラウド設定</button>
+              {mode === "firebase" && fbUser && <button type="button" onClick={() => fb.sdk.signOut(fb.auth)} className="w-full py-2 rounded-xl bg-slate-100 text-xs font-bold">ログアウト（{fbUser.email}）</button>}
+            </div>
+          </div>
+        )}
+      </main>
+
+      <nav className="fixed bottom-0 left-0 right-0 z-30 max-w-md mx-auto bg-white border-t shadow safe-nav">
+        <div className={`grid ${isView ? "grid-cols-4" : "grid-cols-5"}`}>
+          {[
+            { id: "match", label: isView ? "ライブ" : "試合" },
+            { id: "standings", label: "順位" },
+            { id: "schedule", label: "対戦表" },
+            { id: "rules", label: "ルール" },
+            ...(!isView ? [{ id: "settings", label: "設定" }] : [])
+          ].map(item => (
+            <button key={item.id} type="button" onClick={() => setTab(item.id)} className={`py-3 text-xs font-black ${tab === item.id ? "text-emerald-700 bg-emerald-50/60" : "text-slate-500"}`}>{item.label}</button>
+          ))}
+        </div>
+      </nav>
+
+      {toast && <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white px-4 py-2 rounded-full text-xs font-bold shadow">{toast}</div>}
+
+      {winModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-sm rounded-2xl p-5 space-y-3">
+            <div className="text-xs font-black text-emerald-700">第 {winModal.match.matchNumber} 試合 結果確定</div>
+            <div className="font-black text-base leading-snug">
+              {winModal.team === "A" ? `${pName(winModal.match.teamA[0])} ＆ ${pName(winModal.match.teamA[1])}` : `${pName(winModal.match.teamB[0])} ＆ ${pName(winModal.match.teamB[1])}`} の勝利で確定しますか？
+            </div>
+            <div className="text-xs text-slate-600 bg-slate-50 rounded-xl p-2.5">
+              経過時間：{fmtSec(winModal.elapsed)}{(winModal.scoreA > 0 || winModal.scoreB > 0) ? ` ／ スコア：${winModal.scoreA} - ${winModal.scoreB}` : ""}
+            </div>
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button type="button" onClick={() => setWinModal(null)} className="py-3 rounded-xl bg-slate-100 font-bold text-sm">戻る</button>
+              <button type="button" onClick={() => handleWin(winModal)} className="py-3 rounded-xl bg-emerald-600 text-white font-black text-sm">勝利確定</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {editModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-sm rounded-2xl p-5 space-y-3">
+            <div className="font-black text-sm">第{editModal.matchNumber}試合 結果修正</div>
+            <div className="flex items-center justify-between bg-slate-50 p-2.5 rounded-xl text-xs font-bold">
+              <span>TEAM A点</span>
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={() => setEditModal(m => ({ ...m, draftA: Math.max(0, m.draftA - 1) }))} className="w-7 h-7 bg-white border rounded">−</button>
+                <span className="w-6 text-center">{editModal.draftA}</span>
+                <button type="button" onClick={() => setEditModal(m => ({ ...m, draftA: m.draftA + 1 }))} className="w-7 h-7 bg-white border rounded">＋</button>
+              </div>
+              <span>TEAM B点</span>
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={() => setEditModal(m => ({ ...m, draftB: Math.max(0, m.draftB - 1) }))} className="w-7 h-7 bg-white border rounded">−</button>
+                <span className="w-6 text-center">{editModal.draftB}</span>
+                <button type="button" onClick={() => setEditModal(m => ({ ...m, draftB: m.draftB + 1 }))} className="w-7 h-7 bg-white border rounded">＋</button>
+              </div>
+            </div>
+            <button type="button" onClick={() => handleEdit(editModal.id, "A", editModal.draftA, editModal.draftB)} className="w-full py-2.5 rounded-xl bg-emerald-50 border border-emerald-300 font-bold text-xs">TEAM A 勝利で保存</button>
+            <button type="button" onClick={() => handleEdit(editModal.id, "B", editModal.draftA, editModal.draftB)} className="w-full py-2.5 rounded-xl bg-sky-50 border border-sky-300 font-bold text-xs">TEAM B 勝利で保存</button>
+            <button type="button" onClick={() => handleEdit(editModal.id, null, null, null)} className="w-full py-2.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-800 font-bold text-xs">取り消して未実施に戻す</button>
+            <button type="button" onClick={() => setEditModal(null)} className="w-full py-2 rounded-xl bg-slate-100 font-bold text-xs">閉じる</button>
+          </div>
+        </div>
+      )}
+
+      {startModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-sm rounded-2xl p-5 space-y-4">
+            <div className="font-black text-base">大会を開始しますか？</div>
+            <p className="text-xs text-slate-600">
+              参加メンバー（{data.players.map(p => p.name).join("・")}）と対戦表・終了条件が固定されます。
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setStartModal(false)} className="py-3 rounded-xl bg-slate-100 font-bold text-sm">戻る</button>
+              <button type="button" onClick={async () => { await updatePatch({ status: "in_progress" }); setStartModal(false); setTab("match"); showToast("大会を開始しました"); }} className="py-3 rounded-xl bg-emerald-600 text-white font-black text-sm">開始する</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {resetModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-sm rounded-2xl p-5 space-y-4">
+            <div className="font-black text-base text-rose-700">大会をリセットしますか？</div>
+            <p className="text-xs text-slate-600">試合結果・順位データは消去されますが、登録済みメンバー一覧はそのまま保持されます。</p>
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setResetModal(false)} className="py-3 rounded-xl bg-slate-100 font-bold text-sm">戻る</button>
+              <button type="button" onClick={async () => {
+                const chosen = roster.filter(m => selectedIds.includes(m.id));
+                const { matches } = chosen.length === data.playerCount ? generateBestSchedule(chosen) : { matches: [] };
+                await updatePatch({ status: "setup", players: chosen, matches, tieBreakResolutions: {} });
+                setResetModal(false); setTab("match"); showToast("リセットしました");
+              }} className="py-3 rounded-xl bg-rose-600 text-white font-black text-sm">実行</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {shareModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-sm rounded-2xl p-5 space-y-3">
+            <div className="font-black text-base">メンバー共有URL（閲覧専用）</div>
+            <input readOnly value={shareUrl} onFocus={e => e.target.select()} className="w-full rounded-xl border bg-slate-50 px-3 py-2 text-xs font-mono" />
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" onClick={async () => { try { await navigator.clipboard.writeText(shareUrl); showToast("コピーしました"); } catch { showToast("手動でコピーしてください"); } }} className="py-2.5 rounded-xl bg-emerald-600 text-white font-black text-xs">コピー</button>
+              <button type="button" onClick={() => window.open(shareUrl, "_blank", "noopener")} className="py-2.5 rounded-xl bg-slate-900 text-white font-bold text-xs">別タブで開く</button>
+            </div>
+            <button type="button" onClick={() => setShareModal(false)} className="w-full py-2 rounded-xl bg-slate-100 text-xs font-bold">閉じる</button>
+          </div>
+        </div>
+      )}
+
+      {fbModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-sm rounded-2xl p-5 space-y-3">
+            <div className="font-black text-base">Firebase設定</div>
+            {fbInputErr && <div className="text-xs text-rose-700 font-bold">{fbInputErr}</div>}
+            <textarea rows={6} value={fbInput} onChange={e => setFbInput(e.target.value)} placeholder='{"apiKey":"...","authDomain":"...","projectId":"...","appId":"..."}' className="w-full rounded-xl border p-2 text-xs font-mono" />
+            <button type="button" onClick={() => {
+              try {
+                const t = fbInput.trim().replace(/^const\s+\w+\s*=\s*/, "").replace(/;$/, "").replace(/([{,]\s*)([a-zA-Z0-9_]+)\s*:/g, '$1"$2":').replace(/'/g, '"');
+                const p = JSON.parse(t);
+                if (!isValidFb(p)) return setFbInputErr("必須項目が不足しています");
+                sSet(LS_FB_KEY, JSON.stringify(p)); setFbCfg(p); setMode("firebase"); setFbModal(false); showToast("Firebaseへ切替ました");
+              } catch { setFbInputErr("JSONの形式を確認してください"); }
+            }} className="w-full py-2.5 rounded-xl bg-emerald-600 text-white font-black text-xs">保存してクラウド同期へ</button>
+            <button type="button" onClick={() => { setMode("local"); setFbModal(false); }} className="w-full py-2 rounded-xl bg-slate-100 text-xs font-bold">ローカル試用モードのまま</button>
+            <button type="button" onClick={() => setFbModal(false)} className="w-full py-1.5 text-xs text-slate-500 font-bold">閉じる</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
