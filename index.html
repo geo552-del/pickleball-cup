@@ -35,14 +35,13 @@ const { useState, useEffect, useMemo, useRef, useCallback } = React;
 
 // ★ ここにあなたの Firebase Web設定を貼り付けてください
 const DEFAULT_FIREBASE_CONFIG = {
-  apiKey: "AIzaSyD2Y96W2wdKBXFas78mmxTrk7FOCNdi6Jc",
+   apiKey: "AIzaSyD2Y96W2wdKBXFas78mmxTrk7FOCNdi6Jc",
   authDomain: "pickleball-cup.firebaseapp.com",
   projectId: "pickleball-cup",
   storageBucket: "pickleball-cup.firebasestorage.app",
   messagingSenderId: "359465197063",
   appId: "1:359465197063:web:530bea7806031f3c3794a2",
   measurementId: "G-TTEXPN045B"
-
 };
 
 const LS_FB_KEY = "pb_fb_cfg_v1";
@@ -112,11 +111,28 @@ function playEndNotification() {
   } catch {}
 }
 
-const getPrizeRules = (n) => n === 4
-  ? { prizes: { 1: 3000, 2: 2000 }, orgRank: 4, text: "1位:3,000円 / 2位:2,000円 / 3・4位:なし / 4位:次回幹事" }
-  : n === 5
-  ? { prizes: { 1: 3000, 2: 2000 }, orgRank: 5, text: "1位:3,000円 / 2位:2,000円 / 3位以下:なし / 5位:次回幹事" }
-  : { prizes: { 1: 3000, 2: 2000, 3: 1000 }, orgRank: 6, text: "1位:3,000円 / 2位:2,000円 / 3位:1,000円 / 4・5位:なし / 6位:次回幹事" };
+// 1人1,000円プール制の賞金＆暑気払い・忘年会幹事ルール
+const getPrizeRules = (n) => {
+  if (n === 4) {
+    return {
+      prizes: { 1: 3000, 2: 1000 },
+      organizers: { 4: "暑気払い＆忘年会 幹事" },
+      text: "プール1人1,000円（計4,000円）／ 1位:3,000円 / 2位:1,000円 / 4位:暑気払い＆忘年会（両方）幹事"
+    };
+  }
+  if (n === 5) {
+    return {
+      prizes: { 1: 3000, 2: 2000 },
+      organizers: { 4: "暑気払い幹事", 5: "忘年会幹事" },
+      text: "プール1人1,000円（計5,000円）／ 1位:3,000円 / 2位:2,000円 / 4位:暑気払い幹事 / 5位:忘年会幹事"
+    };
+  }
+  return {
+    prizes: { 1: 3000, 2: 2000, 3: 1000 },
+    organizers: { 5: "暑気払い幹事", 6: "忘年会幹事" },
+    text: "プール1人1,000円（計6,000円）／ 1位:3,000円 / 2位:2,000円 / 3位:1,000円 / 5位:暑気払い幹事 / 6位:忘年会幹事"
+  };
+};
 
 const TIE_METHODS = {
   extra_match: { id: "extra_match", label: "同点者だけで追加決定戦", short: "追加決定戦", desc: "勝率・総得点が同じメンバーだけで追加の決定戦を行います。" },
@@ -124,8 +140,8 @@ const TIE_METHODS = {
   janken: { id: "janken", label: "じゃんけん", short: "じゃんけん", desc: "じゃんけんで最終順位を決定します。" }
 };
 const SCORING = {
-  rally: { id: "rally", label: "ラリーポイント方式（推奨）", desc: "サーブ権に関係なくラリー勝者に毎回1点加算。" },
-  traditional: { id: "traditional", label: "通常公式ルールに近い得点方式", desc: "サーブ権を持つ側のみ得点できるサイドアウト制。" }
+  rally: { id: "rally", label: "ラリーポイント方式（推奨）", desc: "サーブ権に関係なくラリー勝者に毎回1点加算。サーブ権は1ラリーごとに相手チームと交代し、チーム内でも順番に行います。" },
+  traditional: { id: "traditional", label: "通常公式ルールに近い得点方式", desc: "サーブ権を持つ側のみ得点できるサイドアウト制（大会特別ルール：サーブ権は1ラリー交代・チーム内順番）。" }
 };
 const END_CONDITIONS = {
   time: { id: "time", label: "時間制", desc: "制限時間終了時点で得点が多い側が勝者（同点時は1点先取延長戦）。" },
@@ -347,7 +363,7 @@ function computeStandings(players, matches, tieRes = {}, tieBreakMethod = "extra
     standings: standings.map(s => ({
       ...s,
       prize: confirmed ? (rules.prizes[s.rank] || 0) : null,
-      isOrg: confirmed ? s.rank === rules.orgRank : false
+      organizerRole: confirmed ? (rules.organizers[s.rank] || "") : ""
     })),
     tieGroups, doneCount, total: matches.length, remaining: matches.length - doneCount,
     allDone, hasUnresolved, confirmed, rules
@@ -1075,22 +1091,22 @@ function App() {
         ) : tab === "standings" ? (
           <>
             <div className={`rounded-2xl p-4 border ${st.confirmed ? "bg-amber-50 border-amber-300" : "bg-white"}`}>
-              <div className="font-black text-base mb-2">🏆 賞金・次回幹事（{data.playerCount}人ルール）</div>
+              <div className="font-black text-base mb-2">🏆 賞金・次回幹事（{data.playerCount}人／1人1,000円プール）</div>
               {st.confirmed ? (
                 <div className="space-y-2">
-                  {st.standings.filter(s => s.prize > 0 || s.isOrg).map(s => (
-                    <div key={s.id} className="bg-white rounded-xl p-3 border border-amber-200 flex justify-between items-center">
-                      <span className="font-black">{s.rank}位 {s.name}</span>
-                      <div className="flex gap-2">
+                  {st.standings.filter(s => s.prize > 0 || s.organizerRole).map(s => (
+                    <div key={s.id} className="bg-white rounded-xl p-3 border border-amber-200 flex justify-between items-center gap-2">
+                      <span className="font-black shrink-0">{s.rank}位 {s.name}</span>
+                      <div className="flex flex-wrap justify-end gap-1.5">
                         {s.prize > 0 && <span className="px-2.5 py-1 rounded-full bg-amber-400 text-xs font-black">賞金 {s.prize.toLocaleString()}円</span>}
-                        {s.isOrg && <span className="px-2.5 py-1 rounded-full bg-rose-600 text-white text-xs font-black">次回幹事</span>}
+                        {s.organizerRole && <span className="px-2.5 py-1 rounded-full bg-rose-600 text-white text-xs font-black">{s.organizerRole}</span>}
                       </div>
                     </div>
                   ))}
                 </div>
               ) : (
-                <div className="text-xs text-slate-700 bg-slate-50 p-3 rounded-xl">
-                  <div className="font-bold mb-1">{!st.allDone ? "⏳ 全試合終了後に確定表示されます" : "⚠️ 勝率・総得点とも同率のメンバーがいるため、決着後に確定表示されます"}</div>
+                <div className="text-xs text-slate-700 bg-slate-50 p-3 rounded-xl space-y-1">
+                  <div className="font-bold">{!st.allDone ? "⏳ 全試合終了後に確定表示されます" : "⚠️ 勝率・総得点とも同率のメンバーがいるため、決着後に確定表示されます"}</div>
                   <div>{st.rules.text}</div>
                 </div>
               )}
@@ -1157,10 +1173,10 @@ function App() {
                           {s.rank}位
                         </span>
                         <div className="min-w-0">
-                          <div className="font-black text-base truncate flex items-center gap-1.5">
-                            {s.name}
+                          <div className="font-black text-base truncate flex flex-wrap items-center gap-1">
+                            <span>{s.name}</span>
                             {s.prize > 0 && <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-bold">¥{s.prize.toLocaleString()}</span>}
-                            {s.isOrg && <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-bold">次回幹事</span>}
+                            {s.organizerRole && <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-bold">{s.organizerRole}</span>}
                           </div>
                           <div className="text-[11px] text-slate-500">試合数 {s.played} ／ 勝ち数 {s.wins}勝（{s.losses}敗）</div>
                         </div>
@@ -1240,20 +1256,22 @@ function App() {
           )
         ) : tab === "rules" ? (
           <div className="bg-white rounded-2xl border p-4 space-y-3">
-            <h2 className="font-black text-base">ピックルボール基本ルール</h2>
+            <h2 className="font-black text-base">ピックルボール基本・大会ルール</h2>
             <ul className="space-y-2 text-xs text-slate-700">
               <li className="bg-slate-50 p-3 rounded-xl"><strong>1. 2対2のダブルス</strong>：毎試合ペアを変えて個人の勝率・総得点を競います。</li>
               <li className="bg-slate-50 p-3 rounded-xl"><strong>2. アンダーハンドサーブ</strong>：腰より下でパドルを振り上げて打ちます。</li>
               <li className="bg-slate-50 p-3 rounded-xl"><strong>3. サーブは対角線に入れる</strong>：クロスコートのサービスボックスに入れます。</li>
-              <li className="bg-slate-50 p-3 rounded-xl"><strong>4. 2バウンドルール</strong>：サーブとレシーブ後の返球はワンバウンドさせます。</li>
-              <li className="bg-slate-50 p-3 rounded-xl"><strong>5. 3打目以降はボレー可能</strong>：双方1バウンド返球後はボレー解禁です。</li>
-              <li className="bg-slate-50 p-3 rounded-xl"><strong>6. キッチン内でのボレー禁止</strong>：ノンボレーゾーン内に足を入れたボレーは反則です。</li>
+              <li className="bg-amber-50 border border-amber-200 p-3 rounded-xl text-amber-950"><strong>4. サーブ権の交代（特別ルール）</strong>：サーブ権は<strong>1ラリーずつ相手チームと交代</strong>し、<strong>チーム内でも順番（交互）</strong>にサーブします。</li>
+              <li className="bg-slate-50 p-3 rounded-xl"><strong>5. 2バウンドルール</strong>：サーブとレシーブ後の返球はワンバウンドさせます。</li>
+              <li className="bg-slate-50 p-3 rounded-xl"><strong>6. 3打目以降はボレー可能</strong>：双方1バウンド返球後はボレー解禁です。</li>
+              <li className="bg-slate-50 p-3 rounded-xl"><strong>7. キッチン内でのボレー禁止</strong>：ノンボレーゾーン内に足を入れたボレーは反則です。</li>
             </ul>
-            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs space-y-1">
+            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs space-y-1.5 leading-relaxed">
               <div className="font-black text-emerald-900">採用ルール：{SCORING[data.scoringSystem]?.label}</div>
               <div>終了条件：{END_CONDITIONS[activeEndCondition]?.label}（{activeEndCondition !== "points" ? `${activeDurationMin}分` : ""}{activeEndCondition === "hybrid" ? " または " : ""}{activeEndCondition !== "time" ? `${activeTargetScore}点先取` : ""}）</div>
               <div>時間切れで同点の場合は<strong>1点先取の延長戦</strong>を行います。</div>
               <div>順位決定：①勝率（勝ち数÷試合数） → ②総得点 → ③{TIE_METHODS[data.tieBreakMethod]?.label}</div>
+              <div className="pt-1 border-t border-emerald-200 font-bold text-emerald-950">賞金・幹事（{data.playerCount}人）：{st.rules.text}</div>
             </div>
           </div>
         ) : (
@@ -1273,6 +1291,9 @@ function App() {
                       {c}人<span className="block text-[10px] font-bold opacity-85">初期{DEFAULT_DURATIONS[c]}分</span>
                     </button>
                   ))}
+                </div>
+                <div className="mt-2 bg-amber-50 border border-amber-200 rounded-xl p-2.5 text-[11px] text-amber-950 font-bold">
+                  {getPrizeRules(data.playerCount).text}
                 </div>
               </div>
 
